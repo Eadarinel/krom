@@ -45,6 +45,18 @@ PROCESS_INFORMATION g_phpPi = {0};
 static SOCKET    g_fcgi_sock   = INVALID_SOCKET;
 static uint16_t  g_fcgi_req_id = 0;
 
+/* Глобальный флаг работы сервера. Обнуляется обработчиком Ctrl+C. */
+static volatile BOOL g_running = TRUE;
+
+BOOL WINAPI ConsoleCtrlHandler(DWORD dwCtrlType)
+{
+    if (dwCtrlType == CTRL_C_EVENT || dwCtrlType == CTRL_CLOSE_EVENT) {
+        g_running = FALSE;
+        return TRUE;
+    }
+    return FALSE;
+}
+
 /* ---------- PHP-FCGI lifecycle ---------- */
 BOOL start_php_fcgi() {
     g_hJob = CreateJobObjectA(NULL, NULL);
@@ -356,7 +368,7 @@ void handle_fastcgi(SOCKET client_fd, const char *method, const char *script_pat
     begin_body.role  = htons(FCGI_RESPONDER);
     begin_body.flags = FCGI_KEEP_CONN;
 
-    char params_buf[4096];
+    char params_buf[8192];
     int  p_len = 0;
     int  err_code = 0;
 
@@ -498,6 +510,8 @@ int main() {
     }
     config_dump(&g_cfg);
 
+    SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
+
     WSADATA wsaData;
     WSAStartup(MAKEWORD(2, 2), &wsaData);
 
@@ -507,30 +521,58 @@ int main() {
     }
 
     SOCKET server_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (server_fd == INVALID_SOCKET) {
+        fprintf(stderr, "socket() failed: %d\n", WSAGetLastError());
+        WSACleanup();
+        return 1;
+    }
+
+    int optval = 1;
+    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&optval, sizeof(optval));
+
     struct sockaddr_in server_addr = {0};
     server_addr.sin_family = AF_INET;
     server_addr.sin_addr.s_addr = INADDR_ANY;
     server_addr.sin_port = htons((u_short)g_cfg.http_port);
 
-    bind(server_fd, (struct sockaddr *)&server_addr, sizeof(server_addr));
-    listen(server_fd, SOMAXCONN);
+    if (bind(server_fd, (struct sockaddr *)&server_addr, sizeof(server_addr)) == SOCKET_ERROR) {
+        fprintf(stderr, "bind() failed: %d\n", WSAGetLastError());
+        closesocket(server_fd);
+        WSACleanup();
+        return 1;
+    }
+
+    if (listen(server_fd, SOMAXCONN) == SOCKET_ERROR) {
+        fprintf(stderr, "listen() failed: %d\n", WSAGetLastError());
+        closesocket(server_fd);
+        WSACleanup();
+        return 1;
+    }
 
     printf("FastCGI HTTP Server listening on http://localhost:%d\n", g_cfg.http_port);
 
     char root_abs[WS_PATH_MAX];
     _fullpath(root_abs, g_cfg.doc_root, sizeof(root_abs));
     size_t root_len = strlen(root_abs);
+    /* Завершающий разделитель гарантирует, что "C:\www" не совпадёт с "C:\www_evil". */
+    if (root_len > 0 && root_abs[root_len - 1] != '\\' && root_abs[root_len - 1] != '/') {
+        root_abs[root_len++] = '\\';
+        root_abs[root_len] = '\0';
+    }
 
     static char buffer[WS_BUFFER_SIZE_MAX];
     int buf_limit = g_cfg.buffer_size;
     if (buf_limit < 2048)                 buf_limit = 2048;
     if (buf_limit > WS_BUFFER_SIZE_MAX)   buf_limit = WS_BUFFER_SIZE_MAX;
 
-    while (1) {
+    while (g_running) {
         struct sockaddr_in client_addr;
         int addr_len = sizeof(client_addr);
         SOCKET client_fd = accept(server_fd, (struct sockaddr *)&client_addr, &addr_len);
         if (client_fd == INVALID_SOCKET) continue;
+
+        int nodelay = 1;
+        setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay, sizeof(nodelay));
 
         /* 1. Читаем заголовки до \r\n\r\n */
         int total    = 0;
@@ -555,10 +597,57 @@ int main() {
         char *hdr_end     = strstr(buffer, "\r\n\r\n");
         int   headers_len = (int)(hdr_end - buffer) + 4;
 
-        /* 2. Request line */
-        char method[16] = {0}, uri[512] = {0}, version[16] = {0};
-        if (sscanf(buffer, "%15s %511s %15s", method, uri, version) != 3 ||
-            strncmp(version, "HTTP/", 5) != 0) {
+        /* 2. Request line (ручной парсинг вместо sscanf) */
+        char method[16] = {0}, uri[WS_PATH_MAX] = {0}, version[16] = {0};
+        char *p = buffer;
+        char *end = buffer + strlen(buffer);
+
+        /* METHOD */
+        char *m_start = p;
+        while (p < end && *p != ' ' && *p != '\t') p++;
+        int m_len = (int)(p - m_start);
+        if (m_len == 0 || m_len >= (int)sizeof(method)) {
+            const char *bad = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n400 Bad Request";
+            send_all(client_fd, bad, (int)strlen(bad));
+            closesocket(client_fd);
+            continue;
+        }
+        memcpy(method, m_start, m_len);
+        method[m_len] = '\0';
+
+        /* пропускаем пробелы */
+        while (p < end && (*p == ' ' || *p == '\t')) p++;
+
+        /* URI */
+        char *u_start = p;
+        while (p < end && *p != ' ' && *p != '\t') p++;
+        int u_len = (int)(p - u_start);
+        if (u_len == 0 || u_len >= (int)sizeof(uri)) {
+            const char *bad = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n400 Bad Request";
+            send_all(client_fd, bad, (int)strlen(bad));
+            closesocket(client_fd);
+            continue;
+        }
+        memcpy(uri, u_start, u_len);
+        uri[u_len] = '\0';
+
+        /* пропускаем пробелы */
+        while (p < end && (*p == ' ' || *p == '\t')) p++;
+
+        /* VERSION */
+        char *v_start = p;
+        while (p < end && *p != '\r' && *p != '\n') p++;
+        int v_len = (int)(p - v_start);
+        if (v_len == 0 || v_len >= (int)sizeof(version)) {
+            const char *bad = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n400 Bad Request";
+            send_all(client_fd, bad, (int)strlen(bad));
+            closesocket(client_fd);
+            continue;
+        }
+        memcpy(version, v_start, v_len);
+        version[v_len] = '\0';
+
+        if (strncmp(version, "HTTP/", 5) != 0) {
             const char *bad = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n400 Bad Request";
             send_all(client_fd, bad, (int)strlen(bad));
             closesocket(client_fd);
@@ -658,9 +747,9 @@ int main() {
         }
 
         /* 6. Маршрутизация */
-        char path[512];
+        char path[WS_PATH_MAX];
         if (strcmp(uri, "/") == 0) {
-            char test_php[MAX_PATH];
+            char test_php[WS_PATH_MAX];
             snprintf(test_php, sizeof(test_php), "%s\\index.php", root_abs);
             if (GetFileAttributesA(test_php) != INVALID_FILE_ATTRIBUTES) {
                 strcpy(path, "/index.php");
@@ -672,7 +761,7 @@ int main() {
             path[sizeof(path) - 1] = '\0';
         }
 
-        char full_path[MAX_PATH], rel_path[WS_PATH_MAX];
+        char full_path[WS_PATH_MAX], rel_path[WS_PATH_MAX];
         snprintf(rel_path, sizeof(rel_path), "%s%s", g_cfg.doc_root, path);
         _fullpath(full_path, rel_path, sizeof(full_path));
 
