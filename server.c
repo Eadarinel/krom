@@ -7,25 +7,19 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 
+#include "config.h"
+
 #pragma comment(lib, "ws2_32.lib")
 
-#define HTTP_PORT 8080
-#define FCGI_HOST "127.0.0.1"
-#define FCGI_PORT 9000
-#define DOC_ROOT "."
-#define BUFFER_SIZE 8192
-#define MAX_BODY (32 * 1024 * 1024)
-#define PHP_CGI_PATH "C:\\Users\\eadarinel\\Desktop\\ctest\\php_server\\php-8.6.0\\php-cgi.exe"
-
-#define FCGI_VERSION_1 1
-#define FCGI_BEGIN_REQUEST 1
-#define FCGI_END_REQUEST 3
-#define FCGI_PARAMS 4
-#define FCGI_STDIN 5
-#define FCGI_STDOUT 6
-#define FCGI_STDERR 7
-#define FCGI_RESPONDER 1
-#define FCGI_KEEP_CONN 0x01
+#define FCGI_VERSION_1      1
+#define FCGI_BEGIN_REQUEST  1
+#define FCGI_END_REQUEST    3
+#define FCGI_PARAMS         4
+#define FCGI_STDIN          5
+#define FCGI_STDOUT         6
+#define FCGI_STDERR         7
+#define FCGI_RESPONDER      1
+#define FCGI_KEEP_CONN      0x01
 
 #pragma pack(push, 1)
 typedef struct {
@@ -62,8 +56,9 @@ BOOL start_php_fcgi() {
 
     SetEnvironmentVariableA("PHP_FCGI_MAX_REQUESTS", "0");
 
-    char cmd_line[MAX_PATH + 64];
-    snprintf(cmd_line, sizeof(cmd_line), "\"%s\" -b %s:%d", PHP_CGI_PATH, FCGI_HOST, FCGI_PORT);
+    char cmd_line[WS_PATH_MAX + 128];
+    snprintf(cmd_line, sizeof(cmd_line), "\"%s\" -b %s:%d",
+             g_cfg.php_cgi_path, g_cfg.fcgi_host, g_cfg.fcgi_port);
 
     STARTUPINFOA si = {0};
     si.cb = sizeof(si);
@@ -72,8 +67,8 @@ BOOL start_php_fcgi() {
 
     DWORD flags = CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB;
 
-    if (!CreateProcessA(PHP_CGI_PATH, cmd_line, NULL, NULL, FALSE, flags, NULL, NULL, &si, &g_phpPi)) {
-        if (!CreateProcessA(PHP_CGI_PATH, cmd_line, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &g_phpPi)) {
+    if (!CreateProcessA(g_cfg.php_cgi_path, cmd_line, NULL, NULL, FALSE, flags, NULL, NULL, &si, &g_phpPi)) {
+        if (!CreateProcessA(g_cfg.php_cgi_path, cmd_line, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &g_phpPi)) {
             printf("Failed to start php-cgi.exe. Error code: %lu\n", GetLastError());
             return FALSE;
         }
@@ -81,7 +76,8 @@ BOOL start_php_fcgi() {
     if (g_hJob) AssignProcessToJobObject(g_hJob, g_phpPi.hProcess);
 
     Sleep(150);
-    printf("Started php-cgi.exe (PID: %lu) on %s:%d\n", g_phpPi.dwProcessId, FCGI_HOST, FCGI_PORT);
+    printf("Started php-cgi.exe (PID: %lu) on %s:%d\n",
+           g_phpPi.dwProcessId, g_cfg.fcgi_host, g_cfg.fcgi_port);
     return TRUE;
 }
 
@@ -131,9 +127,6 @@ static SOCKET fcgi_ensure_connection(void) {
         FD_SET(g_fcgi_sock, &rfds);
         struct timeval tv = {0, 0};
         int r = select(0, &rfds, NULL, NULL, &tv);
-        // r == 0: idle, assume still valid.
-        // r > 0: readable (unexpected data, EOF, or error) -> reconnect.
-        // r < 0: select error -> reconnect.
         if (r != 0) {
             fcgi_close_connection();
         } else {
@@ -146,8 +139,8 @@ static SOCKET fcgi_ensure_connection(void) {
 
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(FCGI_PORT);
-    inet_pton(AF_INET, FCGI_HOST, &addr.sin_addr);
+    addr.sin_port = htons((u_short)g_cfg.fcgi_port);
+    inet_pton(AF_INET, g_cfg.fcgi_host, &addr.sin_addr);
 
     if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR) {
         closesocket(s);
@@ -210,17 +203,13 @@ int fcgi_add_param(char *buf, int buf_size, int offset, const char *key, const c
 }
 
 /* ---------- HTTP header parsing ---------- */
-/* Возвращает указатель на начало значения и длину в out_len.
-   Останавливается на первой пустой строке (конец заголовков),
-   поэтому безопасно вызывать на буфере, в котором после \r\n\r\n
-   ещё лежит тело. */
 static const char *find_header_value(const char *headers, const char *name, int *out_len) {
     size_t nlen = strlen(name);
     const char *p = headers;
     while (p && *p) {
         const char *eol = strstr(p, "\r\n");
         if (!eol) return NULL;
-        if (eol == p) return NULL; /* пустая строка -> конец заголовков */
+        if (eol == p) return NULL;
         if (_strnicmp(p, name, nlen) == 0 && p[nlen] == ':') {
             const char *v  = p + nlen + 1;
             const char *ve = eol;
@@ -237,7 +226,7 @@ static const char *find_header_value(const char *headers, const char *name, int 
 /* ---------- Chunked transfer decoding ---------- */
 typedef struct {
     SOCKET      sock;
-    const char *pending;      /* байты, уже прочитанные вместе с заголовками */
+    const char *pending;
     int         pending_len;
     int         pending_pos;
     char        buf[4096];
@@ -279,11 +268,11 @@ static int cr_getc(ChunkedReader *r) {
 static char *decode_chunked_body(ChunkedReader *r, int *out_len) {
     int   cap = 1024;
     int   len = 0;
+    int   max_body_i = (int)g_cfg.max_body;
     char *body = (char *)malloc(cap);
     if (!body) return NULL;
 
     for (;;) {
-        /* Размер чанка в hex (может быть с расширением после ';') */
         long long size = 0;
         int digits = 0;
         int c;
@@ -294,7 +283,6 @@ static char *decode_chunked_body(ChunkedReader *r, int *out_len) {
             else if (c >= 'a' && c <= 'f') { size = size * 16 + (c - 'a' + 10); digits++; }
             else if (c >= 'A' && c <= 'F') { size = size * 16 + (c - 'A' + 10); digits++; }
             else if (c == ';') {
-                /* пропускаем chunk extension до CRLF */
                 while ((c = cr_getc(r)) >= 0 && c != '\r') {}
                 if (c < 0) goto fail;
                 if ((c = cr_getc(r)) != '\n') goto fail;
@@ -309,7 +297,6 @@ static char *decode_chunked_body(ChunkedReader *r, int *out_len) {
         if (digits == 0) goto fail;
 
         if (size == 0) {
-            /* trailer-секция: строки до пустой строки */
             for (;;) {
                 c = cr_getc(r);
                 if (c < 0) goto fail;
@@ -324,11 +311,11 @@ static char *decode_chunked_body(ChunkedReader *r, int *out_len) {
             break;
         }
 
-        if (size > MAX_BODY || (long long)len + size > MAX_BODY) goto fail;
+        if (size > g_cfg.max_body || (long long)len + size > g_cfg.max_body) goto fail;
 
         while (len + (int)size > cap) {
             int ncap = cap * 2;
-            if (ncap > MAX_BODY) ncap = MAX_BODY;
+            if (ncap > max_body_i) ncap = max_body_i;
             char *nb = (char *)realloc(body, ncap);
             if (!nb) goto fail;
             body = nb;
@@ -506,6 +493,11 @@ void serve_static_file(SOCKET client_fd, const char *full_path) {
 
 /* ---------- main ---------- */
 int main() {
+    if (config_load(NULL, &g_cfg) != 0) {
+        fprintf(stderr, "config: continuing with built-in defaults\n");
+    }
+    config_dump(&g_cfg);
+
     WSADATA wsaData;
     WSAStartup(MAKEWORD(2, 2), &wsaData);
 
@@ -518,29 +510,33 @@ int main() {
     struct sockaddr_in server_addr = {0};
     server_addr.sin_family = AF_INET;
     server_addr.sin_addr.s_addr = INADDR_ANY;
-    server_addr.sin_port = htons(HTTP_PORT);
+    server_addr.sin_port = htons((u_short)g_cfg.http_port);
 
     bind(server_fd, (struct sockaddr *)&server_addr, sizeof(server_addr));
     listen(server_fd, SOMAXCONN);
 
-    printf("FastCGI HTTP Server listening on http://localhost:%d\n", HTTP_PORT);
+    printf("FastCGI HTTP Server listening on http://localhost:%d\n", g_cfg.http_port);
 
-    char root_abs[MAX_PATH];
-    _fullpath(root_abs, DOC_ROOT, MAX_PATH);
+    char root_abs[WS_PATH_MAX];
+    _fullpath(root_abs, g_cfg.doc_root, sizeof(root_abs));
     size_t root_len = strlen(root_abs);
 
-    char buffer[BUFFER_SIZE];
+    static char buffer[WS_BUFFER_SIZE_MAX];
+    int buf_limit = g_cfg.buffer_size;
+    if (buf_limit < 2048)                 buf_limit = 2048;
+    if (buf_limit > WS_BUFFER_SIZE_MAX)   buf_limit = WS_BUFFER_SIZE_MAX;
+
     while (1) {
         struct sockaddr_in client_addr;
         int addr_len = sizeof(client_addr);
         SOCKET client_fd = accept(server_fd, (struct sockaddr *)&client_addr, &addr_len);
         if (client_fd == INVALID_SOCKET) continue;
 
-        /* 1. Читаем заголовки до \r\n\r\n (заголовки могут прийти частями) */
+        /* 1. Читаем заголовки до \r\n\r\n */
         int total    = 0;
         int complete = 0;
-        while (total < BUFFER_SIZE - 1) {
-            int n = recv(client_fd, buffer + total, BUFFER_SIZE - 1 - total, 0);
+        while (total < buf_limit - 1) {
+            int n = recv(client_fd, buffer + total, buf_limit - 1 - total, 0);
             if (n <= 0) break;
             total += n;
             buffer[total] = '\0';
@@ -630,7 +626,7 @@ int main() {
                 continue;
             }
         } else if (content_length > 0) {
-            if (content_length > MAX_BODY) {
+            if ((long long)content_length > g_cfg.max_body) {
                 const char *bad = "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n413";
                 send_all(client_fd, bad, (int)strlen(bad));
                 closesocket(client_fd);
@@ -676,9 +672,9 @@ int main() {
             path[sizeof(path) - 1] = '\0';
         }
 
-        char full_path[MAX_PATH], rel_path[512];
-        snprintf(rel_path, sizeof(rel_path), "%s%s", DOC_ROOT, path);
-        _fullpath(full_path, rel_path, MAX_PATH);
+        char full_path[MAX_PATH], rel_path[WS_PATH_MAX];
+        snprintf(rel_path, sizeof(rel_path), "%s%s", g_cfg.doc_root, path);
+        _fullpath(full_path, rel_path, sizeof(full_path));
 
         if (_strnicmp(full_path, root_abs, root_len) != 0) {
             const char *forbidden = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n403 Access Denied";
